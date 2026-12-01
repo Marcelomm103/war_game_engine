@@ -11,6 +11,7 @@ from war_game_engine.contracts import (
     AgentProtocol,
     FullGameState,
     PlayerObservation,
+    ReinforcementPool,
 )
 from war_game_engine.runner import (
     AGENT_PROTOCOL_VERSION,
@@ -19,6 +20,7 @@ from war_game_engine.runner import (
     AgentDecisionError,
     GameSession,
     RunnerConfigurationError,
+    _render_game_over,
     load_agent,
     load_runner_save,
     main,
@@ -394,3 +396,182 @@ def test_human_action_must_be_currently_legal() -> None:
         match="not in the current legal-action list",
     ):
         session.apply_human_action(action)
+
+
+def test_render_human_turn_shows_reinforcement_breakdown_by_origin() -> None:
+    state = _initial_state()
+    human_player_id = state.decision_player_id
+    assert human_player_id is not None
+
+    state_data = state.model_dump(mode="python")
+    state_data["phase_id"] = "reinforcement_placement"
+    state_data["turn_number"] = 2
+    for territory in state_data["territories"]:
+        if territory["territory_id"] in {"T01", "T02", "T03", "T04"}:
+            territory["owner_player_id"] = human_player_id
+    for player in state_data["players"]:
+        pid = player["public"]["player_id"]
+        owned = [
+            t
+            for t in state_data["territories"]
+            if t["owner_player_id"] == pid
+        ]
+        player["public"]["territory_count"] = len(owned)
+        player["public"]["army_count"] = sum(t["army_count"] for t in owned)
+    state_data["reinforcement_pools"] = (
+        ReinforcementPool(
+            pool_id=f"{human_player_id}:turn-2:territory-count",
+            player_id=human_player_id,
+            origin="territory_count",
+            remaining_armies=3,
+        ).model_dump(mode="python"),
+        ReinforcementPool(
+            pool_id=f"{human_player_id}:turn-2:continent:oceania",
+            player_id=human_player_id,
+            origin="continent_bonus",
+            remaining_armies=2,
+            allowed_territory_ids=("T01", "T02", "T03", "T04"),
+        ).model_dump(mode="python"),
+        ReinforcementPool(
+            pool_id=f"{human_player_id}:turn-2:trade-1:base",
+            player_id=human_player_id,
+            origin="card_trade",
+            remaining_armies=4,
+        ).model_dump(mode="python"),
+        ReinforcementPool(
+            pool_id=f"{human_player_id}:turn-2:trade-1:territory-card:T01",
+            player_id=human_player_id,
+            origin="territory_card",
+            remaining_armies=2,
+            allowed_territory_ids=("T01",),
+            source_card_id="T01",
+        ).model_dump(mode="python"),
+    )
+    reinforcement_state = FullGameState.model_validate(state_data)
+    session = GameSession(
+        state=reinforcement_state,
+        human_player_id=human_player_id,
+        model_specs_by_player={
+            player.public.player_id: MODEL_SPEC
+            for player in state.players
+            if player.public.player_id != human_player_id
+        },
+        models_by_spec={MODEL_SPEC: FirstLegalAgent()},
+    )
+
+    rendered = render_human_turn(
+        reinforcement_state,
+        human_player_id,
+        session.available_actions(),
+    )
+
+    assert "Remaining reinforcements (total: 11):" in rendered
+    assert "  Territories: 3" in rendered
+    assert "  Continent bonus: 2 (Oceania: 2)" in rendered
+    assert "  Card trade: 4" in rendered
+    assert "  Card territory bonus: 2 (Austrália (T01): 2)" in rendered
+    assert (
+        f"  Oceania (+2 armies, conquered by: {human_player_id} [white]):"
+        in rendered
+        or f"  Oceania (+2 armies, conquered by: {human_player_id} ["
+        in rendered
+    )
+    assert "  América do Norte (+5 armies, conquered by: none):" in rendered
+    assert "Current card trade:" not in rendered
+
+    trade_phase_data = reinforcement_state.model_dump(mode="python")
+    trade_phase_data["phase_id"] = "reinforcement"
+    trade_phase_data["deck"]["trade_count"] = 2
+    trade_phase_state = FullGameState.model_validate(trade_phase_data)
+    trade_session = GameSession(
+        state=trade_phase_state,
+        human_player_id=human_player_id,
+        model_specs_by_player={
+            player.public.player_id: MODEL_SPEC
+            for player in state.players
+            if player.public.player_id != human_player_id
+        },
+        models_by_spec={MODEL_SPEC: FirstLegalAgent()},
+    )
+    trade_rendered = render_human_turn(
+        trade_phase_state,
+        human_player_id,
+        trade_session.available_actions(),
+    )
+    assert "Current card trade: #3 (+8 armies)" in trade_rendered
+
+
+def test_multiple_human_players_and_save_resume(tmp_path: Path) -> None:
+    state = _initial_state()
+    first_human = state.initial_placement_order[0]
+    second_human = state.initial_placement_order[1]
+    ai_player = state.initial_placement_order[2]
+
+    session = GameSession(
+        state=state,
+        human_player_ids=(first_human, second_human),
+        model_specs_by_player={ai_player: MODEL_SPEC},
+        models_by_spec={MODEL_SPEC: FirstLegalAgent()},
+    )
+    assert session.human_player_ids == (first_human, second_human)
+    assert session.decision_player_id == first_human
+
+    rendered = render_human_turn(
+        session.state,
+        first_human,
+        session.available_actions(),
+        human_player_ids=session.human_player_ids,
+    )
+    assert f"{first_human} [" in rendered
+    assert rendered.count("(human)") == 2
+
+    while session.decision_player_id == first_human:
+        session.apply_human_action(session.available_actions()[0])
+    assert session.decision_player_id == second_human
+    assert session.human_observation().player_id == second_human
+
+    save_path = tmp_path / "multi-human.json"
+    session.save(save_path)
+    loaded = load_runner_save(save_path)
+    restored = GameSession.from_save(
+        loaded,
+        models_by_spec={MODEL_SPEC: FirstLegalAgent()},
+    )
+    assert restored.human_player_ids == (first_human, second_human)
+
+
+def test_render_game_over_shows_all_players_objectives() -> None:
+    state = _initial_state()
+    state_data = state.model_dump(mode="python")
+    winner_id = state.players[0].public.player_id
+    state_data["phase_id"] = "finished"
+    state_data["is_finished"] = True
+    state_data["winner_player_id"] = winner_id
+    state_data["active_player_id"] = None
+    state_data["turn_player_id"] = None
+    state_data["decision_player_id"] = None
+    state_data["reinforcement_pools"] = ()
+    finished_state = FullGameState.model_validate(state_data)
+
+    rendered = _render_game_over(finished_state)
+
+    assert f"Winner: {winner_id}. Revealed objective:" in rendered
+    assert "Player objectives:" in rendered
+    for index, player in enumerate(finished_state.players, start=1):
+        objective_id = (
+            player.private.objective_fallback_id or player.private.objective_id
+        )
+        assert objective_id is not None
+        objective = next(
+            item
+            for item in WAR1_BOARD_SPEC.objectives
+            if item.objective_id == objective_id
+        )
+        assert (
+            f"  {index}. {player.public.player_id} [{player.public.color}]"
+            in rendered
+        )
+        assert f"({player.private.objective_id}" in rendered
+        assert objective.description in rendered
+
+

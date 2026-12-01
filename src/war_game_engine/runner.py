@@ -7,7 +7,7 @@ import importlib
 import os
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 from uuid import uuid4
@@ -33,10 +33,12 @@ from .contracts import (
     OccupyTerritoryOperation,
     PlaceArmiesOperation,
     PlayerObservation,
+    ReinforcementPool,
     Snapshot,
     TradeCardsOperation,
 )
 from .engine import (
+    _trade_army_bonus,
     apply_action,
     apply_combat_outcome,
     legal_actions,
@@ -115,11 +117,53 @@ class AgentImplementation(Protocol):
     ) -> AgentDecision: ...
 
 
+REINFORCEMENT_PHASE_IDS: frozenset[str] = frozenset(
+    {
+        "initial_placement",
+        "reinforcement",
+        "reinforcement_placement",
+    }
+)
+
+
+def _normalize_human_player_ids(
+    human_player_id: str | None = None,
+    human_player_ids: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    raw_ids: list[str] = []
+    if human_player_ids is not None:
+        raw_ids.extend(human_player_ids)
+    if human_player_id is not None:
+        if not raw_ids:
+            raw_ids.append(human_player_id)
+        elif human_player_id not in raw_ids:
+            raise RunnerConfigurationError(
+                "human_player_id must belong to human_player_ids when both are "
+                "provided."
+            )
+    if not raw_ids:
+        raise RunnerConfigurationError(
+            "At least one human player ID must be provided."
+        )
+    normalized: list[str] = []
+    for player_id in raw_ids:
+        cleaned = player_id.strip()
+        if not cleaned:
+            raise RunnerConfigurationError("Human player ID cannot be blank.")
+        if cleaned in normalized:
+            raise RunnerConfigurationError(
+                f"Duplicate human player ID {cleaned!r}."
+            )
+        normalized.append(cleaned)
+    return tuple(normalized)
+
+
 class RunnerSave(ContractModel):
     contract_type: Literal["war_play_save"]
     schema_version: Literal["1.0"]
     snapshot: Snapshot
     human_player_id: str
+    human_player_ids: tuple[str, ...] = ()
     model_specs_by_player: dict[str, str]
     agent_protocols_by_model: dict[str, AgentProtocol]
     agent_memory_by_player: dict[str, JsonValue] = Field(default_factory=dict)
@@ -134,9 +178,20 @@ class RunnerSave(ContractModel):
         player_ids = {
             player.public.player_id for player in self.snapshot.state.players
         }
-        if self.human_player_id not in player_ids:
+        effective_human_ids = (
+            self.human_player_ids
+            if self.human_player_ids
+            else (self.human_player_id,)
+        )
+        if self.human_player_id not in effective_human_ids:
+            raise ValueError(
+                "Runner save primary human_player_id must be in human_player_ids."
+            )
+        if len(set(effective_human_ids)) != len(effective_human_ids):
+            raise ValueError("Runner save contains duplicate human player IDs.")
+        if not set(effective_human_ids).issubset(player_ids):
             raise ValueError("Runner save references an unknown human player.")
-        ai_player_ids = player_ids - {self.human_player_id}
+        ai_player_ids = player_ids - set(effective_human_ids)
         if set(self.model_specs_by_player) != ai_player_ids:
             raise ValueError("Runner save must assign one model to every AI seat.")
         if any(not spec.strip() for spec in self.model_specs_by_player.values()):
@@ -223,9 +278,10 @@ class GameSession:
         self,
         *,
         state: FullGameState,
-        human_player_id: str,
-        model_specs_by_player: Mapping[str, str],
-        models_by_spec: Mapping[str, AgentImplementation],
+        human_player_id: str | None = None,
+        human_player_ids: Iterable[str] | None = None,
+        model_specs_by_player: Mapping[str, str] | None = None,
+        models_by_spec: Mapping[str, AgentImplementation] | None = None,
         agent_memory_by_player: Mapping[str, JsonValue] | None = None,
         expected_protocols_by_model: Mapping[str, AgentProtocol] | None = None,
         board: BoardSpec = WAR1_BOARD_SPEC,
@@ -240,18 +296,25 @@ class GameSession:
                 f"{board.board_id!r}."
             )
 
+        resolved_human_ids = _normalize_human_player_ids(
+            human_player_id=human_player_id,
+            human_player_ids=human_player_ids,
+        )
         player_ids = {player.public.player_id for player in state.players}
-        if human_player_id not in player_ids:
-            raise RunnerConfigurationError(
-                f"Unknown human player ID {human_player_id!r}."
-            )
-        ai_player_ids = player_ids - {human_player_id}
-        if set(model_specs_by_player) != ai_player_ids:
+        for candidate_id in resolved_human_ids:
+            if candidate_id not in player_ids:
+                raise RunnerConfigurationError(
+                    f"Unknown human player ID {candidate_id!r}."
+                )
+        ai_player_ids = player_ids - set(resolved_human_ids)
+        resolved_model_specs = dict(model_specs_by_player or {})
+        resolved_models = dict(models_by_spec or {})
+        if set(resolved_model_specs) != ai_player_ids:
             raise RunnerConfigurationError(
                 "Assign exactly one model specification to every non-human seat."
             )
-        required_models = set(model_specs_by_player.values())
-        if set(models_by_spec) != required_models:
+        required_models = set(resolved_model_specs.values())
+        if set(resolved_models) != required_models:
             raise RunnerConfigurationError(
                 "Loaded agent models do not match the seat assignments."
             )
@@ -263,7 +326,7 @@ class GameSession:
             )
 
         protocols: dict[str, AgentProtocol] = {}
-        for model_spec, agent in models_by_spec.items():
+        for model_spec, agent in resolved_models.items():
             if not isinstance(agent, AgentImplementation):
                 raise AgentCompatibilityError(
                     f"Model {model_spec!r} must implement AgentImplementation."
@@ -291,9 +354,10 @@ class GameSession:
             )
 
         self.state = state
-        self.human_player_id = human_player_id
-        self.model_specs_by_player = dict(model_specs_by_player)
-        self.models_by_spec = dict(models_by_spec)
+        self.human_player_id = resolved_human_ids[0]
+        self.human_player_ids = resolved_human_ids
+        self.model_specs_by_player = resolved_model_specs
+        self.models_by_spec = resolved_models
         self.agent_protocols_by_model = protocols
         self.agent_memory_by_player = memories
         self.board = board
@@ -306,18 +370,22 @@ class GameSession:
         return legal_actions(self.state, board=self.board)
 
     def human_observation(self) -> PlayerObservation:
-        if self.decision_player_id != self.human_player_id:
+        decision_player_id = self.decision_player_id
+        if (
+            decision_player_id is None
+            or decision_player_id not in self.human_player_ids
+        ):
             raise RunnerConfigurationError(
                 "The human is not responsible for the current decision."
             )
         return observe_player(
             self.state,
-            self.human_player_id,
+            decision_player_id,
             legal_actions=self.available_actions(),
         )
 
     def apply_human_action(self, action: Action) -> None:
-        if self.decision_player_id != self.human_player_id:
+        if self.decision_player_id not in self.human_player_ids:
             raise RunnerConfigurationError(
                 "The human is not responsible for the current decision."
             )
@@ -335,7 +403,7 @@ class GameSession:
             raise RunnerConfigurationError(
                 "The current game state has no decision player."
             )
-        if player_id == self.human_player_id:
+        if player_id in self.human_player_ids:
             raise RunnerConfigurationError(
                 "The human is responsible for the current decision."
             )
@@ -422,6 +490,7 @@ class GameSession:
             schema_version=RUNNER_SAVE_SCHEMA_VERSION,
             snapshot=snapshot,
             human_player_id=self.human_player_id,
+            human_player_ids=self.human_player_ids,
             model_specs_by_player=self.model_specs_by_player,
             agent_protocols_by_model=self.agent_protocols_by_model,
             agent_memory_by_player=self.agent_memory_by_player,
@@ -453,6 +522,7 @@ class GameSession:
         return cls(
             state=restored.state,
             human_player_id=save.human_player_id,
+            human_player_ids=save.human_player_ids or (save.human_player_id,),
             model_specs_by_player=save.model_specs_by_player,
             models_by_spec=models_by_spec,
             agent_memory_by_player=save.agent_memory_by_player,
@@ -520,9 +590,34 @@ def load_agents(model_specs: Sequence[str]) -> dict[str, AgentImplementation]:
     }
 
 
+def _normalize_human_seats(
+    player_count: int,
+    human_seat: int | Sequence[int],
+) -> tuple[int, ...]:
+    raw_seats = (
+        (human_seat,) if isinstance(human_seat, int) else tuple(human_seat)
+    )
+    if not raw_seats:
+        raise RunnerConfigurationError(
+            "At least one human seat must be provided."
+        )
+    seen: list[int] = []
+    for seat in raw_seats:
+        if isinstance(seat, bool) or not 1 <= seat <= player_count:
+            raise RunnerConfigurationError(
+                f"Human seat must be between 1 and {player_count}."
+            )
+        if seat in seen:
+            raise RunnerConfigurationError(
+                f"Human seat {seat} was specified more than once."
+            )
+        seen.append(seat)
+    return tuple(seen)
+
+
 def model_specs_for_seats(
     player_count: int,
-    human_seat: int,
+    human_seat: int | Sequence[int],
     *,
     shared_model: str | None,
     seat_models: Sequence[str] = (),
@@ -532,16 +627,19 @@ def model_specs_for_seats(
         raise RunnerConfigurationError(
             f"WAR 1 classic requires between {minimum} and {maximum} players."
         )
-    if not 1 <= human_seat <= player_count:
-        raise RunnerConfigurationError(
-            f"Human seat must be between 1 and {player_count}."
-        )
+    human_seats = _normalize_human_seats(player_count, human_seat)
     if shared_model is not None and seat_models:
         raise RunnerConfigurationError(
             "Use either --model or --seat-model, not both."
         )
 
-    ai_seats = set(range(1, player_count + 1)) - {human_seat}
+    ai_seats = set(range(1, player_count + 1)) - set(human_seats)
+    if not ai_seats:
+        if shared_model is not None or seat_models:
+            raise RunnerConfigurationError(
+                "No AI seats are available when all players are human."
+            )
+        return {}
     if shared_model is not None:
         if not shared_model.strip():
             raise RunnerConfigurationError("Model specification cannot be blank.")
@@ -651,12 +749,92 @@ def format_action(
     return operation.action_type
 
 
+def _continent_label_for_pool(
+    pool: ReinforcementPool,
+    board: BoardSpec = WAR1_BOARD_SPEC,
+) -> str:
+    allowed = set(pool.allowed_territory_ids or ())
+    for continent in board.map.continents:
+        if pool.pool_id.endswith(f":{continent.continent_id}"):
+            return continent.name
+        continent_territories = {
+            territory.territory_id
+            for territory in board.map.territories
+            if territory.continent_id == continent.continent_id
+        }
+        if allowed and allowed == continent_territories:
+            return continent.name
+    return pool.pool_id
+
+
+def _render_reinforcement_summary(
+    pools: Sequence[ReinforcementPool],
+    *,
+    board: BoardSpec = WAR1_BOARD_SPEC,
+) -> tuple[str, ...]:
+    territory_armies = sum(
+        pool.remaining_armies
+        for pool in pools
+        if pool.origin == "territory_count"
+    )
+    continent_pools = tuple(
+        pool for pool in pools if pool.origin == "continent_bonus"
+    )
+    continent_armies = sum(pool.remaining_armies for pool in continent_pools)
+    trade_armies = sum(
+        pool.remaining_armies for pool in pools if pool.origin == "card_trade"
+    )
+    territory_card_pools = tuple(
+        pool for pool in pools if pool.origin == "territory_card"
+    )
+    territory_card_armies = sum(
+        pool.remaining_armies for pool in territory_card_pools
+    )
+    total_armies = (
+        territory_armies
+        + continent_armies
+        + trade_armies
+        + territory_card_armies
+    )
+
+    continent_details = (
+        " ("
+        + ", ".join(
+            f"{_continent_label_for_pool(pool, board)}: {pool.remaining_armies}"
+            for pool in continent_pools
+        )
+        + ")"
+        if continent_pools
+        else ""
+    )
+    territory_card_details = (
+        " ("
+        + ", ".join(
+            f"{_territory_label(pool.source_card_id or '', board)}: "
+            f"{pool.remaining_armies}"
+            for pool in territory_card_pools
+        )
+        + ")"
+        if territory_card_pools
+        else ""
+    )
+    return (
+        "",
+        f"Remaining reinforcements (total: {total_armies}):",
+        f"  Territories: {territory_armies}",
+        f"  Continent bonus: {continent_armies}{continent_details}",
+        f"  Card trade: {trade_armies}",
+        f"  Card territory bonus: {territory_card_armies}{territory_card_details}",
+    )
+
+
 def render_human_turn(
     state: FullGameState,
     human_player_id: str,
     actions: Sequence[Action],
     *,
     board: BoardSpec = WAR1_BOARD_SPEC,
+    human_player_ids: Iterable[str] | None = None,
 ) -> str:
     observation = observe_player(
         state,
@@ -664,6 +842,12 @@ def render_human_turn(
         legal_actions=tuple(actions),
     )
     public = observation.public_state
+    all_human_ids = set(
+        _normalize_human_player_ids(
+            human_player_id=human_player_id,
+            human_player_ids=human_player_ids,
+        )
+    )
     player_by_id = {player.player_id: player for player in public.players}
     seat_by_id = {
         player.public.player_id: index
@@ -676,7 +860,7 @@ def render_human_turn(
     ]
     for player in public.players:
         status = "eliminated" if player.is_eliminated else "active"
-        role = " (human)" if player.player_id == human_player_id else ""
+        role = " (human)" if player.player_id in all_human_ids else ""
         lines.append(
             f"  {seat_by_id[player.player_id]}. {player.player_id} "
             f"[{player.color}]{role}: {player.territory_count} territories, "
@@ -684,19 +868,49 @@ def render_human_turn(
         )
 
     lines.extend(("", "Board:"))
-    for territory in state.territories:
-        owner = (
-            player_by_id.get(territory.owner_player_id)
-            if territory.owner_player_id is not None
-            else None
+    territory_continent_by_id = {
+        territory.territory_id: territory.continent_id
+        for territory in board.map.territories
+    }
+    for continent in board.map.continents:
+        continent_territories = tuple(
+            territory
+            for territory in state.territories
+            if territory_continent_by_id.get(territory.territory_id)
+            == continent.continent_id
         )
-        owner_label = (
-            f"{owner.player_id} [{owner.color}]" if owner is not None else "unowned"
-        )
+        owners = {
+            territory.owner_player_id for territory in continent_territories
+        }
+        conquered_by_label = "none"
+        if continent_territories and len(owners) == 1:
+            sole_owner_id = next(iter(owners))
+            if sole_owner_id is not None:
+                continent_owner = player_by_id.get(sole_owner_id)
+                conquered_by_label = (
+                    f"{continent_owner.player_id} [{continent_owner.color}]"
+                    if continent_owner is not None
+                    else sole_owner_id
+                )
         lines.append(
-            f"  {_territory_label(territory.territory_id, board)}: "
-            f"{owner_label}, {territory.army_count} armies"
+            f"  {continent.name} (+{continent.reinforcement_bonus} armies, "
+            f"conquered by: {conquered_by_label}):"
         )
+        for territory in continent_territories:
+            owner = (
+                player_by_id.get(territory.owner_player_id)
+                if territory.owner_player_id is not None
+                else None
+            )
+            owner_label = (
+                f"{owner.player_id} [{owner.color}]"
+                if owner is not None
+                else "unowned"
+            )
+            lines.append(
+                f"    {_territory_label(territory.territory_id, board)}: "
+                f"{owner_label}, {territory.army_count} armies"
+            )
 
     objective_id = observation.private_state.objective_id
     objective = next(
@@ -718,6 +932,22 @@ def render_human_turn(
     cards = observation.private_state.hand_card_ids
     card_labels = ", ".join(_territory_label(card_id, board) for card_id in cards)
     lines.append(f"Your private cards: {card_labels or '(none)'}")
+    if public.phase_id == "reinforcement":
+        next_trade_number = state.deck.trade_count + 1
+        next_trade_bonus = _trade_army_bonus(next_trade_number)
+        lines.append(
+            f"Current card trade: #{next_trade_number} "
+            f"(+{next_trade_bonus} armies)"
+        )
+
+    player_pools = tuple(
+        pool
+        for pool in public.reinforcement_pools
+        if pool.player_id == human_player_id
+    )
+    if public.phase_id in REINFORCEMENT_PHASE_IDS or player_pools:
+        lines.extend(_render_reinforcement_summary(player_pools, board=board))
+
     lines.extend(("", "Legal actions:"))
     lines.extend(
         f"  {index}. {format_action(action, board=board)}"
@@ -737,31 +967,71 @@ def _format_combat_outcome(outcome: ChanceOutcome) -> str:
     return f"Combat resolved — outcome: {outcome.outcome}"
 
 
+def _format_player_objective(
+    objective_id: str | None,
+    fallback_id: str | None,
+    *,
+    objective_by_id: Mapping[str, str],
+) -> str:
+    effective_id = fallback_id or objective_id
+    if effective_id is None:
+        return "(none)"
+    effective_desc = objective_by_id.get(effective_id, effective_id)
+    if (
+        fallback_id is not None
+        and objective_id is not None
+        and fallback_id != objective_id
+    ):
+        original_desc = objective_by_id.get(objective_id, objective_id)
+        return (
+            f"({objective_id} -> fallback {fallback_id}) {effective_desc} "
+            f"[original: {original_desc}]"
+        )
+    return f"({effective_id}) {effective_desc}"
+
+
 def _render_game_over(
     state: FullGameState,
     *,
     board: BoardSpec = WAR1_BOARD_SPEC,
 ) -> str:
     public = to_public_game_state(state)
+    objective_by_id = {
+        item.objective_id: item.description for item in board.objectives
+    }
     if public.winner_player_id is None:
-        return "Game finished without a winner."
-    objective_id = (
-        public.winner_objective_fallback_id or public.winner_objective_id
-    )
-    objective = next(
-        (
-            item
-            for item in board.objectives
-            if item.objective_id == objective_id
-        ),
-        None,
-    )
-    if objective is None:
-        return f"Winner: {public.winner_player_id}."
-    return (
-        f"Winner: {public.winner_player_id}. Revealed objective: "
-        f"{objective.description}"
-    )
+        header = "Game finished without a winner."
+    else:
+        winner_objective_id = (
+            public.winner_objective_fallback_id or public.winner_objective_id
+        )
+        winner_description = (
+            objective_by_id.get(winner_objective_id)
+            if winner_objective_id is not None
+            else None
+        )
+        if winner_description is None:
+            header = f"Winner: {public.winner_player_id}."
+        else:
+            header = (
+                f"Winner: {public.winner_player_id}. Revealed objective: "
+                f"{winner_description}"
+            )
+
+    lines = [header, "", "Player objectives:"]
+    for index, player in enumerate(state.players, start=1):
+        pid = player.public.player_id
+        winner_tag = " (winner)" if pid == public.winner_player_id else ""
+        objective_text = _format_player_objective(
+            player.private.objective_id,
+            player.private.objective_fallback_id,
+            objective_by_id=objective_by_id,
+        )
+        lines.append(
+            f"  {index}. {pid} [{player.public.color}]{winner_tag}: "
+            f"{objective_text}"
+        )
+    return "\n".join(lines)
 
 
 def _run_session(
@@ -784,7 +1054,7 @@ def _run_session(
                 raise RunnerConfigurationError(
                     "A nonterminal game has no decision player."
                 )
-            if player_id == session.human_player_id:
+            if player_id in session.human_player_ids:
                 actions = session.available_actions()
                 if not actions:
                     raise RunnerConfigurationError(
@@ -794,9 +1064,10 @@ def _run_session(
                 output_fn(
                     render_human_turn(
                         session.state,
-                        session.human_player_id,
+                        player_id,
                         actions,
                         board=session.board,
+                        human_player_ids=session.human_player_ids,
                     )
                 )
                 try:
@@ -849,7 +1120,13 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Play WAR 1 classic against AgentProtocol-compatible models."
     )
     parser.add_argument("--players", type=int, help="Number of seats (3-6).")
-    parser.add_argument("--human-seat", type=int, help="Human seat, numbered from 1.")
+    parser.add_argument(
+        "--human-seat",
+        type=int,
+        action="append",
+        default=[],
+        help="Human seat, numbered from 1; repeat for multiple human players.",
+    )
     parser.add_argument(
         "--model",
         help="Agent factory module:callable; assign it to every AI seat.",
@@ -872,10 +1149,15 @@ def _session_from_args(
     args: argparse.Namespace,
 ) -> tuple[GameSession, Path | None]:
     if args.resume is not None:
-        if any(
-            value is not None
-            for value in (args.players, args.human_seat, args.seed, args.game_id)
-        ) or args.model is not None or args.seat_model:
+        if (
+            any(
+                value is not None
+                for value in (args.players, args.seed, args.game_id)
+            )
+            or bool(args.human_seat)
+            or args.model is not None
+            or args.seat_model
+        ):
             raise RunnerConfigurationError(
                 "When using --resume, player, seed, and model settings come "
                 "from the save file."
@@ -887,15 +1169,16 @@ def _session_from_args(
 
     if args.players is None:
         raise RunnerConfigurationError("--players is required for a new game.")
-    if args.human_seat is None:
+    if not args.human_seat:
         raise RunnerConfigurationError("--human-seat is required for a new game.")
     if args.seed is None:
         raise RunnerConfigurationError("--seed is required for a new game.")
     if args.seed < 0:
         raise RunnerConfigurationError("--seed must be non-negative.")
+    human_seats = _normalize_human_seats(args.players, args.human_seat)
     model_specs = model_specs_for_seats(
         args.players,
-        args.human_seat,
+        human_seats,
         shared_model=args.model,
         seat_models=args.seat_model,
     )
@@ -912,9 +1195,11 @@ def _session_from_args(
         players,
         args.seed,
     )
+    human_player_ids = tuple(f"player-{seat}" for seat in human_seats)
     session = GameSession(
         state=setup.state,
-        human_player_id=f"player-{args.human_seat}",
+        human_player_id=human_player_ids[0],
+        human_player_ids=human_player_ids,
         model_specs_by_player=model_specs,
         models_by_spec=models,
     )
